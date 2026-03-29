@@ -1,0 +1,118 @@
+name: "JiTCatch — AI Catching Tests"
+description: "Generate catching tests that find bugs before code review. Inspired by Meta's JiTTests (FSE 2026)."
+author: "wjddusrb03"
+
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  llm_provider:
+    description: "LLM provider to use (claude or openai)"
+    required: false
+    default: "claude"
+  api_key:
+    description: "API key for the LLM provider"
+    required: true
+  model:
+    description: "Model name (e.g., claude-sonnet-4-20250514, gpt-4o)"
+    required: false
+    default: ""
+  language:
+    description: "Programming language (python, javascript, typescript)"
+    required: false
+    default: "auto"
+  test_framework:
+    description: "Test framework (pytest, jest, vitest, auto)"
+    required: false
+    default: "auto"
+  max_mutants:
+    description: "Maximum number of mutants per changed function"
+    required: false
+    default: "3"
+  max_tests:
+    description: "Maximum number of catching tests to generate"
+    required: false
+    default: "10"
+  confidence_threshold:
+    description: "Minimum confidence score to report (0.0-1.0)"
+    required: false
+    default: "0.7"
+  comment_on_pr:
+    description: "Whether to post results as a PR comment"
+    required: false
+    default: "true"
+  fail_on_catch:
+    description: "Whether to fail the action if bugs are caught"
+    required: false
+    default: "false"
+
+outputs:
+  bugs_found:
+    description: "Number of bugs caught"
+  tests_generated:
+    description: "Number of catching tests generated"
+  report_json:
+    description: "JSON report of all findings"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install JiTCatch
+      shell: bash
+      run: |
+        pip install -q "${{ github.action_path }}"
+        pip install -q "${{ github.action_path }}[${{ inputs.llm_provider }}]"
+
+    - name: Get PR diff
+      shell: bash
+      id: diff
+      run: |
+        git fetch origin ${{ github.event.pull_request.base.ref }} --depth=50
+        git diff origin/${{ github.event.pull_request.base.ref }}...HEAD > /tmp/pr_diff.patch
+        echo "diff_file=/tmp/pr_diff.patch" >> $GITHUB_OUTPUT
+
+    - name: Run JiTCatch
+      shell: bash
+      env:
+        JITCATCH_API_KEY: ${{ inputs.api_key }}
+        JITCATCH_PROVIDER: ${{ inputs.llm_provider }}
+        JITCATCH_MODEL: ${{ inputs.model }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        jitcatch run \
+          --diff-file "${{ steps.diff.outputs.diff_file }}" \
+          --repo-path "${{ github.workspace }}" \
+          --language "${{ inputs.language }}" \
+          --test-framework "${{ inputs.test_framework }}" \
+          --max-mutants "${{ inputs.max_mutants }}" \
+          --max-tests "${{ inputs.max_tests }}" \
+          --confidence-threshold "${{ inputs.confidence_threshold }}" \
+          ${{ inputs.comment_on_pr == 'true' && '--comment-on-pr' || '' }} \
+          --pr-number "${{ github.event.pull_request.number }}" \
+          --repo-name "${{ github.repository }}" \
+          --output-json /tmp/jitcatch_report.json
+
+    - name: Set outputs
+      shell: bash
+      run: |
+        if [ -f /tmp/jitcatch_report.json ]; then
+          echo "bugs_found=$(python -c 'import json; r=json.load(open("/tmp/jitcatch_report.json")); print(r.get("bugs_found", 0))')" >> $GITHUB_OUTPUT
+          echo "tests_generated=$(python -c 'import json; r=json.load(open("/tmp/jitcatch_report.json")); print(r.get("tests_generated", 0))')" >> $GITHUB_OUTPUT
+          echo "report_json=$(cat /tmp/jitcatch_report.json)" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Fail if bugs caught
+      shell: bash
+      if: ${{ inputs.fail_on_catch == 'true' }}
+      run: |
+        BUGS=$(python -c 'import json; r=json.load(open("/tmp/jitcatch_report.json")); print(r.get("bugs_found", 0))' 2>/dev/null || echo 0)
+        if [ "$BUGS" -gt 0 ]; then
+          echo "::error::JiTCatch found $BUGS potential bug(s). See PR comments for details."
+          exit 1
+        fi
